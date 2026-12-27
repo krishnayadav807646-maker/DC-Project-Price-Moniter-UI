@@ -1,163 +1,288 @@
-import pymysql
-import pandas as pd
+import os
+from datetime import datetime, timedelta
 import random
+
+import pandas as pd
+import pymysql
 import requests
-def fetch_data():
-    api_url="https://fakestoreapi.com/products"
-    response=requests.get(api_url)
-    data=response.json()
-    df=pd.DataFrame(data)
-    return clean(df)
-def clean(df):
-    for i in df["rating"]:
-        df["rating"]=i["rate"]
-    return df.drop(columns=["image", "description"])
+
 
 def connection():
-    conn=pymysql.connect(
-        host="localhost",
-        user="root",
-        password="12345",
-        database="gt",
-        cursorclass=pymysql.cursors.DictCursor,
-        autocommit=True)
-    cur=conn.cursor()
+    """Connect to MySQL, creating the configured database when needed."""
+    host = os.getenv("DB_HOST", "localhost")
+    user = os.getenv("DB_USER", "root")
+    password = os.getenv("DB_PASSWORD", "")
+    database = os.getenv("DB_NAME", "gt")
+
+    server = pymysql.connect(
+        host=host, user=user, password=password,
+        charset="utf8mb4", autocommit=True
+    )
+    try:
+        with server.cursor() as cursor:
+            cursor.execute(
+                f"CREATE DATABASE IF NOT EXISTS `{database}` "
+                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            )
+    finally:
+        server.close()
+
+    conn = pymysql.connect(
+        host=host, user=user, password=password, database=database,
+        charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False
+    )
+    cur = conn.cursor()
+    setup_schema(cur)
+    conn.commit()
+    return conn, cur
+
+
+def setup_schema(cur):
     cur.execute("""
         CREATE TABLE IF NOT EXISTS products (
             id INT PRIMARY KEY,
             title VARCHAR(255) NOT NULL,
-            category VARCHAR(100)
+            category VARCHAR(100),
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS price_history (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            product_id INT NOT NULL,
+            name VARCHAR(255),
+            price DECIMAL(10,2) NOT NULL,
+            checked_at DATETIME NOT NULL,
+            INDEX idx_price_product_date (product_id, checked_at),
+            CONSTRAINT fk_price_product FOREIGN KEY (product_id)
+                REFERENCES products(id) ON DELETE CASCADE
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            product_id INT NOT NULL,
+            old_price DECIMAL(10,2),
+            new_price DECIMAL(10,2),
+            change_pct DECIMAL(7,2),
+            created_at DATETIME NOT NULL,
+            CONSTRAINT fk_alert_product FOREIGN KEY (product_id)
+                REFERENCES products(id) ON DELETE CASCADE
         )
     """)
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS price_history (
-        id         INT AUTO_INCREMENT PRIMARY KEY,
-        product_id  INT,
-        name       varchar(255),
-        price      DECIMAL(10,2) NOT NULL,
-        checked_at DATETIME NOT NULL
-    )
-    """)
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS alerts (
-        id         INT AUTO_INCREMENT PRIMARY KEY,
-        product_id INT NOT NULL,
-        old_price  DECIMAL(10,2),
-        new_price  DECIMAL(10,2),
-        change_pct DECIMAL(6,2),
-        created_at DATETIME NOT NULL,
-        FOREIGN KEY (product_id) REFERENCES products(id)
-    )
-    """)
-    conn.commit()
-    return conn, cur
+def setup_table():
+    conn, cur = connection()
+    cur.close()
+    conn.close()
 
-def fill(conn, cur, df):
 
-    # Step 1: First insert products into products table
-    for i in range(len(df)):
-        sql = """
-        INSERT INTO products (id, title, category)
-        VALUES (%s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-        title = VALUES(title),
-        category = VALUES(category)
-        """
-        cur.execute(sql, (
-            int(df["id"].iloc[i]),
-            df["title"].iloc[i],
-            df["category"].iloc[i]
-        ))
+def fetch_products():
+    response = requests.get("https://fakestoreapi.com/products", timeout=20)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, list):
+        raise ValueError("Product API returned an unexpected response.")
+    return data
 
-    for i in range(len(df)):
-        dt_str = f"2026-11-{1+i:02d} {random.randint(0,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d}"
 
-        sql = """
-        INSERT INTO price_history
-        (product_id, name, price, checked_at)
-        VALUES (%s, %s, %s, %s)
-        """
+def clean(data):
+    """Normalize Fake Store API product data into database-ready rows."""
+    if isinstance(data, pd.DataFrame):
+        records = data.to_dict("records")
+    else:
+        records = data
 
-        cur.execute(sql, (
-            int(df["id"].iloc[i]),
-            df["title"].iloc[i],
-            float(df["price"].iloc[i]),
-            dt_str
-        ))
+    cleaned = []
+    for item in records:
+        rating = item.get("rating") or {}
+        cleaned.append({
+            "id": int(item["id"]),
+            "title": str(item.get("title", "Untitled"))[:255],
+            "category": str(item.get("category", "Other"))[:100],
+            "price": round(float(item.get("price", 0)), 2),
+            "rating": float(rating.get("rate", 0)) if isinstance(rating, dict) else 0.0,
+        })
+    return pd.DataFrame(cleaned)
 
-    for i in range(len(df)):
-        dt_str = f"2026-12-{1+i:02d} {random.randint(0,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d}"
 
-        low = int(round(df["price"].iloc[i] * 0.95))
-        high = int(round(df["price"].iloc[i] * 1.05))
+def simulates_price_changes(products):
+    """Apply a small random movement for demo/testing purposes."""
+    result = products.copy()
+    if not result.empty:
+        factors = [random.uniform(0.94, 1.06) for _ in range(len(result))]
+        result["price"] = [
+            round(float(price) * factor, 2)
+            for price, factor in zip(result["price"], factors)
+        ]
+    return result
 
-        cur.execute(sql, (
-            int(df["id"].iloc[i]),
-            df["title"].iloc[i],
-            random.randint(low, high),
-            dt_str
-        ))
 
-    conn.commit()
-def delete_all_data(conn,cur):
-    cur.execute("delete from alerts")
-    cur.execute("delete from price_history")
-    cur.execute("delete from products")
-    cur.execute("ALTER TABLE price_history AUTO_INCREMENT = 1")
-    conn.commit()
-    print("all data deleted")
+def store_prices(products):
+    if products is None or products.empty:
+        return 0
 
-def check_alert(alert_percent=2):
-    import pymysql
-    conn=pymysql.connect(
-        host="localhost",
-        user="root",
-        password="12345",
-        database="gt",
-        cursorclass=pymysql.cursors.DictCursor)
-
-    cur=conn.cursor()
-    cur.execute("select id,title from products")
-    products=cur.fetchall()
-    massages=[]
-
-    for product in products_db:
-        pid=product["id"]
-        title=product["title"]
-
-        cur.execute("select price from price_history where product_id=%s order by checked_at desc limit 2",(pid,))
-        products_db=cur.fetchall()
-        messages=[]
-
-        for product in products_db:
-            pid=product["id"]
-            title=product["title"]
-
-            cur.execute("select price from price_history where product_id=%s order by checked_at desc limit 2",(pid,))
-            rows=cur.fetchall()
-
-            if len(rows)<2:
-                continue
-
-            new_price=float(rows[0]["price"])
-            old_price=float(rows[1]["price"])
-            percent=((new_price-old_price)/old_price)*100
-
-            if abs(percent)>=aleart_percent:
-                cur.execute("insert into alerts(product_id,old_price,new_price,change_pct,created_at)''values(%s,%s,%s,%s,now())",(pid,old_price,new_price,round(percent,2),datetime.now()))
-
-                word="drop" if percent<0 else "Risk"
-                massages.append(f"{word}:{title[:35]}{old_price}->{new_price}({percent:+.1f}%)")
-
+    conn, cur = connection()
+    try:
+        now = datetime.now()
+        for row in products.to_dict("records"):
+            cur.execute("""
+                INSERT INTO products (id, title, category)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    title = VALUES(title), category = VALUES(category)
+            """, (int(row["id"]), row["title"], row["category"]))
+            cur.execute("""
+                INSERT INTO price_history (product_id, name, price, checked_at)
+                VALUES (%s, %s, %s, %s)
+            """, (int(row["id"]), row["title"], float(row["price"]), now))
         conn.commit()
+        return len(products)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
         cur.close()
         conn.close()
-        return messages
+
+
+def backfill(products, days=14):
+    """Create clearly synthetic demo history; it is not historical market data."""
+    if products is None or products.empty:
+        return 0
+
+    conn, cur = connection()
+    inserted = 0
+    try:
+        now = datetime.now()
+        for row in products.to_dict("records"):
+            cur.execute("""
+                INSERT INTO products (id, title, category)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    title = VALUES(title), category = VALUES(category)
+            """, (int(row["id"]), row["title"], row["category"]))
+            base_price = float(row["price"])
+            for day in range(days, -1, -1):
+                price = round(base_price * random.uniform(0.94, 1.06), 2)
+                checked_at = now - timedelta(days=day)
+                cur.execute("""
+                    INSERT INTO price_history (product_id, name, price, checked_at)
+                    VALUES (%s, %s, %s, %s)
+                """, (int(row["id"]), row["title"], price, checked_at))
+                inserted += 1
+        conn.commit()
+        return inserted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def fetch_data():
+    conn, cur = connection()
+    try:
+        cur.execute("""
+            SELECT id, product_id, name, price, checked_at
+            FROM price_history ORDER BY checked_at DESC, id DESC
+        """)
+        return pd.DataFrame(cur.fetchall())
+    finally:
+        cur.close()
+        conn.close()
+
+
+def run_query(query, params=None):
+    conn, cur = connection()
+    try:
+        cur.execute(query, params or ())
+        rows = cur.fetchall()
+        return pd.DataFrame(rows)
+    finally:
+        cur.close()
+        conn.close()
+
+
+def delete_all_data(conn=None, cur=None):
+    owns_connection = conn is None or cur is None
+    if owns_connection:
+        conn, cur = connection()
+    try:
+        cur.execute("DELETE FROM alerts")
+        cur.execute("DELETE FROM price_history")
+        cur.execute("DELETE FROM products")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if owns_connection:
+            cur.close()
+            conn.close()
+
+
+def fill(conn, cur, df):
+    """Compatibility helper for the original Fill Data button."""
+    if df is None or df.empty:
+        return
+    for row in df.to_dict("records"):
+        cur.execute("""
+            INSERT INTO products (id, title, category)
+            VALUES (%s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                title = VALUES(title), category = VALUES(category)
+        """, (int(row["id"]), row["title"], row["category"]))
+        for offset in (30, 1):
+            checked_at = datetime.now() - timedelta(days=offset)
+            cur.execute("""
+                INSERT INTO price_history (product_id, name, price, checked_at)
+                VALUES (%s, %s, %s, %s)
+            """, (int(row["id"]), row["title"], float(row["price"]), checked_at))
+    conn.commit()
+
+
+def price_summary():
+    return run_query("""
+        SELECT p.id, p.title, p.category,
+               ROUND(MIN(h.price), 2) AS lowest_price,
+               ROUND(MAX(h.price), 2) AS highest_price,
+               ROUND(AVG(h.price), 2) AS average_price,
+               COUNT(h.id) AS checks
+        FROM products p
+        LEFT JOIN price_history h ON h.product_id = p.id
+        GROUP BY p.id, p.title, p.category
+        ORDER BY p.title
+    """)
 
 
 def category_summary():
-    return run_query("""select p.category, count(distinct p.id)as products,round(avg(h.price),2)""")
-    
+    return run_query("""
+        SELECT p.category, COUNT(DISTINCT p.id) AS products,
+               ROUND(AVG(h.price), 2) AS average_price
+        FROM products p
+        LEFT JOIN price_history h ON h.product_id = p.id
+        GROUP BY p.category
+        ORDER BY p.category
+    """)
 
+
+def recent_alerts(limit=20):
+    return run_query("""
+        SELECT a.id, p.title, a.old_price, a.new_price,
+               a.change_pct, a.created_at
+        FROM alerts a JOIN products p ON p.id = a.product_id
+        ORDER BY a.created_at DESC LIMIT %s
+    """, (int(limit),))
+
+
+def price_history():
+    return run_query("""
+        SELECT p.title, h.price, h.checked_at
+        FROM price_history h JOIN products p ON p.id = h.product_id
+        ORDER BY h.checked_at
+    """)
