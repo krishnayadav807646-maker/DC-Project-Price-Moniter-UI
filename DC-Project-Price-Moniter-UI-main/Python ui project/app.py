@@ -17,6 +17,17 @@ except Exception as exc:
     )
     st.stop()
 
+# Automatically seed the database with the sample products used by this project
+# when the TiDB tables are empty, so the dashboard is populated on first launch.
+try:
+    product_count = run_query("SELECT COUNT(*) AS total FROM products")
+    if not product_count or int(product_count[0]["total"]) == 0:
+        initial_products = fetch_data()
+        initial_saved = store_prices(initial_products)
+        st.sidebar.success(f"Initial setup: saved {initial_saved} sample product prices.")
+except Exception as seed_error:
+    st.warning(f"Automatic initial data load could not complete: {seed_error}. Use 'Fetch latest prices' in the sidebar to retry.")
+
 st.sidebar.header("Actions")
 alert_percent = st.sidebar.slider("Alert threshold (%)", 1, 50, 5)
 
