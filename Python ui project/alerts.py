@@ -1,39 +1,54 @@
 from datetime import datetime
-from db import connect
-    cur=conn.cursor()
-    cur.execute("select id,title from products")
-    products=cur.fetchall()
-    massages=[]
 
-    for product in products_db:
-        pid=product["id"]
-        title=product["title"]
+from db import connection
 
-        cur.execute("select price from price_history where product_id=%s order by checked_at desc limit 2",(pid,))
-        products_db=cur.fetchall()
-        messages=[]
 
-        for product in products_db:
-            pid=product["id"]
-            title=product["title"]
+def check_alerts(alert_percent=2):
+    """Create alerts when the latest price changes by the selected percentage."""
+    conn, cur = connection()
+    messages = []
+    try:
+        cur.execute("SELECT product_id, title FROM products")
+        products = cur.fetchall()
 
-            cur.execute("select price from price_history where product_id=%s order by checked_at desc limit 2",(pid,))
-            rows=cur.fetchall()
+        for product in products:
+            product_id = product["product_id"]
+            title = product["title"]
 
-            if len(rows)<2:
+            cur.execute(
+                """SELECT price FROM price_history
+                   WHERE product_id=%s
+                   ORDER BY checked_at DESC, id DESC LIMIT 2""",
+                (product_id,),
+            )
+            rows = cur.fetchall()
+            if len(rows) < 2:
                 continue
 
-            new_price=float(rows[0]["price"])
-            old_price=float(rows[1]["price"])
-            percent=((new_price-old_price)/old_price)*100
+            new_price = float(rows[0]["price"])
+            old_price = float(rows[1]["price"])
+            if old_price == 0:
+                continue
 
-            if abs(percent)>=aleart_percent:
-                cur.execute("insert into alerts(product_id,old_price,new_price,change_pct,created_at)''values(%s,%s,%s,%s,now())",(pid,old_price,new_price,round(percent,2),datetime.now()))
-
-                word="drop" if percent<0 else "Risk"
-                massages.append(f"{word}:{title[:35]}{old_price}->{new_price}({percent:+.1f}%)")
+            percent = ((new_price - old_price) / old_price) * 100
+            if abs(percent) >= float(alert_percent):
+                cur.execute(
+                    """INSERT INTO alerts
+                       (product_id, old_price, new_price, change_pct, created_at)
+                       VALUES (%s, %s, %s, %s, %s)""",
+                    (product_id, old_price, new_price, round(percent, 2), datetime.now()),
+                )
+                direction = "Drop" if percent < 0 else "Increase"
+                messages.append(
+                    f"{direction}: {title[:35]} | {old_price:.2f} -> "
+                    f"{new_price:.2f} ({percent:+.1f}%)"
+                )
 
         conn.commit()
+        return messages
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
         cur.close()
         conn.close()
-        return messages
