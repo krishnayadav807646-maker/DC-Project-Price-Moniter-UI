@@ -35,12 +35,12 @@ try:
         SELECT p.id, p.title, p.category,
                h.price, h.checked_at
         FROM products p
-        JOIN price_history h ON h.id = (
-            SELECT h2.id FROM price_history h2
-            WHERE h2.product_id = p.id
-            ORDER BY h2.checked_at DESC, h2.id DESC
-            LIMIT 1
-        )
+        JOIN (
+            SELECT product_id, MAX(id) AS latest_id
+            FROM price_history
+            GROUP BY product_id
+        ) latest_ids ON latest_ids.product_id = p.id
+        JOIN price_history h ON h.id = latest_ids.latest_id
         ORDER BY p.id
     """)
     latest = pd.DataFrame(rows)
