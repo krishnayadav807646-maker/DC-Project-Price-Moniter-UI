@@ -5,7 +5,7 @@ from db import delete_all_data, fetch_data, run_query, setup_table, store_prices
 
 st.set_page_config(page_title="Price Monitor", page_icon="📊", layout="wide")
 st.title("📊 Price Monitor")
-st.caption("Track product prices and review price changes over time.")
+st.caption("Track 75 demo products across electronics, groceries, appliances and more. Sample INR prices are simulated for testing, not live retailer prices.")
 
 try:
     setup_table()
