@@ -1,96 +1,99 @@
 import streamlit as st
 import pandas as pd
-from db import connection,fetch_data,delete_all_data,fill,clean
 
-conn,cur=connection()
-df=fetch_data()
-def filling():
-    global conn,cur,df
-    fill(conn,cur,df)
-st.sidebar.title("Settings")
-if st.sidebar.button("Fill Data"):
-    filling()
-    cur.execute("select * from price_history")
-    row=cur.fetchall()
-    df_main=pd.DataFrame(row,columns=["id","product_id","name","price","checked_at"])
-    st.write(df_main)
-if st.sidebar.button("Delete"):
-    delete_all_data(conn,cur)
+from db import connection, fetch_data, fill, delete_all_data
 
+
+st.set_page_config(page_title="Price Monitor", page_icon="📉", layout="wide")
 st.title("Price Monitor")
 
+st.sidebar.title("Settings")
+if st.sidebar.button("Fill Data"):
+    conn, cur = connection()
+    try:
+        products = fetch_data()
+        fill(conn, cur, products)
+        st.sidebar.success(f"Saved price history for {len(products)} products.")
+    except Exception as exc:
+        conn.rollback()
+        st.sidebar.error(f"Could not fill data: {exc}")
+    finally:
+        cur.close()
+        conn.close()
 
-tab1,tab2,tab3=st.tabs(["Decreased table","increased table","category summary"])
-cur.execute("select * from price_history")
-row=cur.fetchall()
-df_main=pd.DataFrame(row,columns=["id","product_id","name","price","checked_at"])
-inc={}
-dec={}
-for i in range(1,21):
-    d=df_main[df_main["product_id"]==i]["price"]
-    if (d.iloc[0]-d.iloc[1])<=-0.05: 
-        inc[i]=round(((d.iloc[1]-d.iloc[0])/d.iloc[0])*100,2)
-    if (d.iloc[0]-d.iloc[1])>=0.05:   
-        dec[i]=round(((d.iloc[1]-d.iloc[0])/d.iloc[0])*100,2)
-rows=[]
-for i,x in dec.items():
-    rows.append({
-    'product_id':i,
-    'title':df_main.loc[i-1,"name"],
-    "old_price":df_main[df_main["product_id"]==i].iloc[0]["price"],
-    "new_price":df_main[df_main["product_id"]==i].iloc[1]["price"],
-    "prcnt(drop)":x})
-df_table1 = pd.DataFrame(rows,columns=['product_id', 'title', 'old_price','new_price','prcnt(drop)'])
+if st.sidebar.button("Delete"):
+    try:
+        delete_all_data()
+        st.sidebar.success("All data deleted.")
+        st.rerun()
+    except Exception as exc:
+        st.sidebar.error(f"Delete failed: {exc}")
 
-with tab1:
-    st.dataframe(df_table1[df_table1["prcnt(drop)"]<st.sidebar.slider("Decreased %", -8, 0, -2)])
-rows2=[]
-for i,x in inc.items():
-    rows2.append({
-    'product_id':i,
-    'title':df_main.loc[i-1,"name"],
-    "old_price":df_main[df_main["product_id"]==i].iloc[0]["price"],
-    "new_price":df_main[df_main["product_id"]==i].iloc[1]["price"],
-    "prcnt(up)":x})
-df_table2 = pd.DataFrame(rows2,columns=['product_id', 'title', 'old_price','new_price','prcnt(up)'])
-with tab2:
-    st.dataframe(df_table2[df_table2["prcnt(up)"]>st.sidebar.slider("Increased %", 0, 8, 2)])
-with tab3:
-    df=df[["id","title","category"]]
-    df["prct"]=0
-    df["prct"] = df["prct"].astype(float)
-    for i in df["id"]:
-        if i in inc:
-            df.loc[df["id"] == i, "prct"] = float(round(inc[i], 2))
-        elif i in dec:
-            df.loc[df["id"] == i, "prct"] = float(round(dec[i], 2))
-    totals = df.groupby("category")["prct"].sum()
-    totals = totals.sort_values()
-    st.dataframe(totals)
-    totals=totals.reset_index()
-    for i in totals[totals["prct"]<0]["category"]:
+try:
+    conn, cur = connection()
+    cur.execute(
+        """SELECT ph.product_id, ph.name, ph.price, ph.checked_at,
+                  p.category
+           FROM price_history ph
+           LEFT JOIN products p ON p.product_id=ph.product_id
+           ORDER BY ph.checked_at DESC, ph.id DESC"""
+    )
+    records = cur.fetchall()
+    cur.close()
+    conn.close()
+    history = pd.DataFrame(records)
 
-        st.write(f"it's time to buy {i} because the price has dropped")
-    if st.toggle("Press for charts"):
-        st.bar_chart(totals, x="category", y="prct")
-        c1, c2, c3, c4 = st.columns(4)
+    if history.empty:
+        st.info("No price history yet. Click 'Fill Data' in the sidebar.")
+        st.stop()
 
-        b1 = c1.button("men's clothing")
-        b2 = c2.button("women's clothing")
-        b3 = c3.button("electronics")
-        b4 = c4.button("jewellery")
+    latest = history.sort_values(["product_id", "checked_at"]).groupby(
+        "product_id", as_index=False
+    ).tail(2)
+    changes = []
+    for product_id, group in latest.groupby("product_id"):
+        group = group.sort_values("checked_at")
+        if len(group) < 2:
+            continue
+        old_price = float(group.iloc[0]["price"])
+        new_price = float(group.iloc[1]["price"])
+        if old_price == 0:
+            continue
+        change = ((new_price - old_price) / old_price) * 100
+        changes.append({
+            "product_id": product_id,
+            "title": group.iloc[-1]["name"],
+            "category": group.iloc[-1]["category"],
+            "old_price": old_price,
+            "new_price": new_price,
+            "change_percent": round(change, 2),
+        })
 
-        if b1:
-            st.bar_chart(df[df["category"]=="men's clothing"],x="title",y="prct")
-        if b2:
-            st.bar_chart(df[df["category"]=="women's clothing"],x="title",y="prct")
-        if b3:
-            st.bar_chart(df[df["category"]=="electronics"],x="title",y="prct")
-        if b4:
-            st.bar_chart(df[df["category"]=="jewelery"], x="title", y="prct")
-cur.close()
-conn.close()
+    change_df = pd.DataFrame(changes)
+    tab1, tab2, tab3 = st.tabs(
+        ["Decreased table", "Increased table", "Category summary"]
+    )
 
+    with tab1:
+        threshold = st.sidebar.slider("Decreased %", -20, 0, -2)
+        decreased = change_df[change_df["change_percent"] <= threshold] if not change_df.empty else change_df
+        st.dataframe(decreased, use_container_width=True, hide_index=True)
 
+    with tab2:
+        threshold = st.sidebar.slider("Increased %", 0, 20, 2)
+        increased = change_df[change_df["change_percent"] >= threshold] if not change_df.empty else change_df
+        st.dataframe(increased, use_container_width=True, hide_index=True)
 
+    with tab3:
+        if change_df.empty:
+            st.info("At least two price records per product are needed for category changes.")
+        else:
+            totals = change_df.groupby("category", dropna=False)["change_percent"].mean().reset_index()
+            totals = totals.sort_values("change_percent")
+            st.dataframe(totals, use_container_width=True, hide_index=True)
+            st.bar_chart(totals, x="category", y="change_percent")
+            for _, row in totals[totals["change_percent"] < 0].iterrows():
+                st.write(f"It's a good time to check prices in {row['category']}.")
 
+except Exception as exc:
+    st.error(f"Could not load price monitor: {exc}")
