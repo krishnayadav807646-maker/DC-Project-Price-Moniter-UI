@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-from db import delete_all_data, fetch_data, run_query, setup_table, store_prices
+from db import add_product_price, delete_all_data, fetch_data, run_query, setup_table, store_prices
 
 st.set_page_config(page_title="Price Monitor", page_icon="📊", layout="wide")
 st.title("📊 Price Monitor")
@@ -40,6 +40,63 @@ if st.sidebar.button("Fetch latest prices", type="primary"):
     except Exception as exc:
         st.sidebar.error(f"Could not fetch/save prices: {exc}")
 
+st.subheader("➕ Manage products and prices")
+st.caption("Add any product manually or record a new price for a product already being tracked.")
+
+add_col, update_col = st.columns(2)
+
+with add_col:
+    st.markdown("#### Add a new product")
+    with st.form("add_new_product_form", clear_on_submit=True):
+        new_title = st.text_input("Product name", placeholder="e.g. Samsung 1TB SSD")
+        new_category = st.text_input("Category", placeholder="e.g. Electronics")
+        new_price = st.number_input("Current price (₹)", min_value=0.01, value=999.0, step=10.0)
+        add_submitted = st.form_submit_button("Add product", type="primary", use_container_width=True)
+        if add_submitted:
+            if not new_title.strip() or not new_category.strip():
+                st.error("Product name aur category dono fill karein.")
+            else:
+                try:
+                    product_id, created = add_product_price(new_title, new_category, new_price)
+                    st.success("New product add ho gaya." if created else "Product already existed; new price record add ho gaya.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Product add nahi ho paya: {exc}")
+
+with update_col:
+    st.markdown("#### Update an existing product price")
+    try:
+        tracked_products = run_query("SELECT id, title, category FROM products ORDER BY title")
+        if tracked_products:
+            product_options = {int(item["id"]): item for item in tracked_products}
+            selected_product_id = st.selectbox(
+                "Choose product",
+                options=list(product_options.keys()),
+                format_func=lambda product_id: product_options[product_id]["title"],
+                key="update_price_product",
+            )
+            with st.form("update_existing_price_form", clear_on_submit=True):
+                updated_price = st.number_input("New price (₹)", min_value=0.01, value=999.0, step=10.0)
+                update_submitted = st.form_submit_button("Save price update", use_container_width=True)
+                if update_submitted:
+                    selected_product = product_options[selected_product_id]
+                    try:
+                        add_product_price(
+                            selected_product["title"],
+                            selected_product.get("category") or "Other",
+                            updated_price,
+                        )
+                        st.success("New price history record saved.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Price update nahi ho paya: {exc}")
+        else:
+            st.info("Abhi koi product nahi hai. Pehle left side se product add karein.")
+    except Exception as exc:
+        st.error(f"Products load nahi ho paaye: {exc}")
+
+st.divider()
+
 st.subheader("Overview")
 try:
     rows = run_query("""
@@ -69,7 +126,7 @@ try:
         c1, c2, c3 = st.columns(3)
         c1.metric("Products tracked", len(latest))
         c2.metric("Categories", latest["category"].nunique())
-        c3.metric("Price records", len(history))
+        price_record_count = run_query("SELECT COUNT(*) AS total FROM price_history")\n        c3.metric("Price records", int(price_record_count[0]["total"]) if price_record_count else 0)
 
         st.subheader("Latest product prices")
         st.dataframe(latest, use_container_width=True, hide_index=True)
