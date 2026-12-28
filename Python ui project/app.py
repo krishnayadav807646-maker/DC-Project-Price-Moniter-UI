@@ -1,39 +1,119 @@
 import streamlit as st
 import pandas as pd
-from db import connection, fetch_data, delete_all_data, fill, clean
-from db import setup_table, run_query, delete_all_data
-from api_client import fetch_products, clean, simulates_price_changes, store_prices, backfill
+
+from db import (
+    setup_table,
+    fetch_products,
+    clean,
+    simulates_price_changes,
+    store_prices,
+    backfill,
+    delete_all_data,
+    price_summary,
+    category_summary,
+    recent_alerts,
+    price_history,
+)
 from alerts import check_alerts
-from reports import price_summary, category_summary, recent_alerts, price_history
 
-st.set_page_config(page_title="price monitor", page_icon=" ", layout="wide")
-st.title("price monitor")
 
-setup_table()
+st.set_page_config(page_title="Price Monitor", page_icon="📉", layout="wide")
+st.title("Price Monitor")
+st.caption("Track product prices, compare changes and receive alerts.")
 
-st.sidebar.header("actions")
+try:
+    setup_table()
+except Exception as exc:
+    st.error(f"Database connection/setup failed: {exc}")
+    st.stop()
+
+st.sidebar.header("Actions")
 simulate = st.sidebar.checkbox("Simulate price changes", value=True)
-alert_percent = st.sidebar.slider("Alert%", 1, 20, 2)
+alert_percent = st.sidebar.slider("Alert threshold (%)", 1, 20, 2)
 
-if st.sidebar.button("fetch new price"):
-    raw = fetch_products()
-    fresh = clean(raw)
-    if simulate:
-        fresh = simulates_price_changes(fresh)
-    store_prices(fresh)
-    msgs = check_alerts(alert_percent)
-    st.sidebar.success(f"Saved {len(fresh)} prices. {len(msgs)} alert(s).")
+if st.sidebar.button("Fetch new prices", type="primary"):
+    try:
+        fresh = clean(fetch_products())
+        if simulate:
+            fresh = simulates_price_changes(fresh)
+        saved = store_prices(fresh)
+        messages = check_alerts(alert_percent)
+        st.sidebar.success(f"Saved {saved} product prices. {len(messages)} alert(s).")
+        for message in messages:
+            st.sidebar.write(message)
+        st.rerun()
+    except Exception as exc:
+        st.sidebar.error(f"Could not fetch/save prices: {exc}")
 
-    for m in msgs:
-        st.sidebar.write(m)
-
-if st.sidebar.button("add demo history (14 days)"):
-    raw = fetch_products()
-    backfill(clean(raw), 14)
-    st.sidebar.success("Added 14 days history")
+if st.sidebar.button("Add demo history (14 days)"):
+    try:
+        count = backfill(clean(fetch_products()), 14)
+        st.sidebar.success(f"Demo history added for {count} products.")
+        st.rerun()
+    except Exception as exc:
+        st.sidebar.error(f"Could not create demo history: {exc}")
 
 st.sidebar.divider()
-sure = st.sidebar.checkbox("I want to delete all data")
-if sure:
-    delete_all_data()
-    st.sidebar.warning("All data deleted")
+if st.sidebar.button("Delete all data"):
+    st.session_state["confirm_delete"] = True
+
+if st.session_state.get("confirm_delete", False):
+    st.sidebar.warning("This will permanently delete all saved products, prices and alerts.")
+    if st.sidebar.button("Confirm delete"):
+        try:
+            delete_all_data()
+            st.session_state["confirm_delete"] = False
+            st.sidebar.success("All project data deleted.")
+            st.rerun()
+        except Exception as exc:
+            st.sidebar.error(f"Delete failed: {exc}")
+
+try:
+    summary = price_summary()
+    history = price_history()
+    categories = category_summary()
+    alerts = recent_alerts()
+
+    if not summary.empty:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Products tracked", len(summary))
+        c2.metric("Price records", len(history))
+        c3.metric("Alerts", len(alerts))
+
+    tab1, tab2, tab3, tab4 = st.tabs(
+        ["Product Summary", "Price History", "Categories", "Alerts"]
+    )
+
+    with tab1:
+        st.subheader("Product prices")
+        if summary.empty:
+            st.info("No product data yet. Use 'Fetch new prices' from the sidebar.")
+        else:
+            st.dataframe(summary, use_container_width=True, hide_index=True)
+
+    with tab2:
+        st.subheader("Price history")
+        if history.empty:
+            st.info("No price history available.")
+        else:
+            st.dataframe(history, use_container_width=True, hide_index=True)
+            chart_data = history.sort_values("checked_at")
+            st.line_chart(chart_data, x="checked_at", y="price", color="title")
+
+    with tab3:
+        st.subheader("Category summary")
+        if categories.empty:
+            st.info("No category data available.")
+        else:
+            st.dataframe(categories, use_container_width=True, hide_index=True)
+            st.bar_chart(categories, x="category", y="average_price")
+
+    with tab4:
+        st.subheader("Recent price alerts")
+        if alerts.empty:
+            st.info("No alerts generated yet.")
+        else:
+            st.dataframe(alerts, use_container_width=True, hide_index=True)
+
+except Exception as exc:
+    st.error(f"Could not load dashboard data: {exc}")
