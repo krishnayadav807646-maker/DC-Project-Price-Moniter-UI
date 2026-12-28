@@ -126,7 +126,8 @@ try:
         c1, c2, c3 = st.columns(3)
         c1.metric("Products tracked", len(latest))
         c2.metric("Categories", latest["category"].nunique())
-        price_record_count = run_query("SELECT COUNT(*) AS total FROM price_history")\n        c3.metric("Price records", int(price_record_count[0]["total"]) if price_record_count else 0)
+        price_record_count = run_query("SELECT COUNT(*) AS total FROM price_history")
+        c3.metric("Price records", int(price_record_count[0]["total"]) if price_record_count else 0)
 
         st.subheader("Latest product prices")
         st.dataframe(latest, use_container_width=True, hide_index=True)
