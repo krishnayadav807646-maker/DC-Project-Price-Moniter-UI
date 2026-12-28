@@ -220,6 +220,54 @@ def store_prices(df):
         conn.close()
 
 
+
+def add_product_price(title, category, price):
+    """Create a product if needed and append a manually entered price record."""
+    title = str(title).strip()[:255]
+    category = str(category).strip()[:100]
+    price = round(float(price), 2)
+    if not title:
+        raise ValueError("Product name is required.")
+    if price <= 0:
+        raise ValueError("Price must be greater than zero.")
+
+    conn, cur = connection()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        cur.execute(
+            "SELECT id FROM products WHERE LOWER(title)=LOWER(%s) LIMIT 1",
+            (title,),
+        )
+        existing = cur.fetchone()
+        created = existing is None
+        if created:
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM products")
+            product_id = int(cur.fetchone()["next_id"])
+            cur.execute(
+                "INSERT INTO products (id, title, category) VALUES (%s, %s, %s)",
+                (product_id, title, category),
+            )
+        else:
+            product_id = int(existing["id"])
+            cur.execute(
+                "UPDATE products SET title=%s, category=%s WHERE id=%s",
+                (title, category, product_id),
+            )
+
+        cur.execute(
+            """INSERT INTO price_history (product_id, name, price, checked_at)
+               VALUES (%s, %s, %s, %s)""",
+            (product_id, title, price, now),
+        )
+        conn.commit()
+        return product_id, created
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
 def run_query(query, params=None):
     conn, cur = connection()
     try:
