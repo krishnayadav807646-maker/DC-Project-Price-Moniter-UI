@@ -1,77 +1,154 @@
-import pymysql
+import os
+from datetime import datetime, timezone
+
 import pandas as pd
-import random
+import pymysql
 import requests
-def fetch_data():
-    api_url="https://fakestoreapi.com/products"
-    response=requests.get(api_url)
-    data=response.json()
-    df=pd.DataFrame(data)
-    return clean(df)
-def clean(df):
-    for i in df["rating"]:
-        df["rating"]=i["rate"]
-    return df.drop(columns=["image", "description"])
+
 
 def connection():
-    conn=pymysql.connect(
-        host="gateway01.us-east-1.prod.aws.tidbcloud.com",
-        user="3hcedetnfp5eGEf.root",
-        password="IqLbo99x3cvURaTk",
-        database="gt",
-        port=4000,
-        cursorclass=pymysql.cursors.DictCursor,
-        autocommit=True)
-    cur=conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS products (
-            id INT PRIMARY KEY,
-            title VARCHAR(255) NOT NULL,
-            category VARCHAR(100)
+    """Connect to TiDB using Render environment variables."""
+    required = ("TIDB_HOST", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DATABASE")
+    missing = [name for name in required if not os.getenv(name)]
+    if missing:
+        raise RuntimeError(
+            "Missing database environment variables: " + ", ".join(missing)
         )
-    """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS products (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        product_id  INT,
-        name       varchar(255),
-        price      DECIMAL(10,2) NOT NULL,
-        checked_at DATETIME NOT NULL
+    conn = pymysql.connect(
+        host=os.environ["TIDB_HOST"],
+        user=os.environ["TIDB_USER"],
+        password=os.environ["TIDB_PASSWORD"],
+        database=os.environ["TIDB_DATABASE"],
+        port=int(os.getenv("TIDB_PORT", "4000")),
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False,
+        connect_timeout=15,
+        read_timeout=30,
+        write_timeout=30,
+        ssl={"ca": "/etc/ssl/certs/ca-certificates.crt"},
     )
-    """)
+    return conn, conn.cursor()
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS alerts (
-        id         INT AUTO_INCREMENT PRIMARY KEY,
-        product_id INT NOT NULL,
-        old_price  DECIMAL(10,2),
-        new_price  DECIMAL(10,2),
-        change_pct DECIMAL(6,2),
-        created_at DATETIME NOT NULL,
-        FOREIGN KEY (product_id) REFERENCES products(id)
+
+def setup_table():
+    conn, cur = connection()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS products (
+                id INT PRIMARY KEY,
+                title VARCHAR(255) NOT NULL,
+                category VARCHAR(100)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS price_history (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                product_id INT NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                price DECIMAL(10,2) NOT NULL,
+                checked_at DATETIME NOT NULL,
+                INDEX idx_price_product_time (product_id, checked_at)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                product_id INT NOT NULL,
+                old_price DECIMAL(10,2),
+                new_price DECIMAL(10,2),
+                change_pct DECIMAL(7,2),
+                created_at DATETIME NOT NULL,
+                INDEX idx_alert_created (created_at)
+            )
+        """)
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+
+def fetch_data():
+    response = requests.get(
+        "https://fakestoreapi.com/products", timeout=25
     )
-    """)
-    conn.commit()
-    return conn, cur
+    response.raise_for_status()
+    return clean(pd.DataFrame(response.json()))
 
-def fill(conn,cur,df):
-    for i in range(len(df)):
-        dt_str = (f"2026-11-{1+i:02d}:{random.randint(0,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d}")
-        sql = "insert into price_history (product_id, name, price, checked_at) values (%s, %s, %s, %s)"
-        cur.execute(sql,(int(df["id"][i]),df["title"][i],float(df["price"][i]),dt_str))
-    conn.commit()
-    for i in range(len(df)):
-        dt_str = (f"2026-12-{1+i:02d}:{random.randint(0,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d}")
-        sql = "insert into price_history (product_id, name, price, checked_at) values (%s, %s, %s, %s)"
-        low = int(round(df["price"][i] * (1 - 0.05)))
-        high = int(round(df["price"][i] * (1 + 0.05)))
-        cur.execute(sql, (int(df["id"][i]), df["title"][i], random.randint(low, high), dt_str))
-    conn.commit()
-def delete_all_data(conn,cur):
-    cur.execute("delete from alerts")
-    cur.execute("delete from price_history")
-    cur.execute("delete from products")
-    cur.execute("ALTER TABLE price_history AUTO_INCREMENT = 1")
-    conn.commit()
-    print("all data deleted")
+
+def clean(df):
+    result = df.copy()
+    if "rating" in result.columns:
+        result["rating"] = result["rating"].apply(
+            lambda value: value.get("rate") if isinstance(value, dict) else value
+        )
+    return result.drop(
+        columns=["image", "description", "rating", "rating_count"],
+        errors="ignore",
+    )
+
+
+def store_prices(df):
+    if df.empty:
+        return 0
+
+    conn, cur = connection()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    saved = 0
+    try:
+        for row in df.to_dict("records"):
+            product_id = int(row["id"])
+            title = str(row["title"])[:255]
+            category = str(row.get("category", ""))[:100]
+            price = float(row["price"])
+
+            cur.execute(
+                """INSERT INTO products (id, title, category)
+                   VALUES (%s, %s, %s)
+                   ON DUPLICATE KEY UPDATE
+                   title=VALUES(title), category=VALUES(category)""",
+                (product_id, title, category),
+            )
+            cur.execute(
+                """INSERT INTO price_history
+                   (product_id, name, price, checked_at)
+                   VALUES (%s, %s, %s, %s)""",
+                (product_id, title, price, now),
+            )
+            saved += 1
+        conn.commit()
+        return saved
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def run_query(query, params=None):
+    conn, cur = connection()
+    try:
+        cur.execute(query, params or ())
+        if query.lstrip().lower().startswith(("select", "show", "describe")):
+            return cur.fetchall()
+        conn.commit()
+        return cur.rowcount
+    finally:
+        cur.close()
+        conn.close()
+
+
+def delete_all_data():
+    conn, cur = connection()
+    try:
+        cur.execute("DELETE FROM alerts")
+        cur.execute("DELETE FROM price_history")
+        cur.execute("DELETE FROM products")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
