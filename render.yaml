@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: DC-Project-Price-Moniter-UI
+    name: Krishna-DC-Project-Price-Moniter-UI
     runtime: python
     plan: free
     region: oregon
