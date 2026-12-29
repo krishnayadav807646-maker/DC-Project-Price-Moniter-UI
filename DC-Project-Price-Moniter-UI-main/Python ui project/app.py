@@ -3,9 +3,9 @@ import streamlit as st
 
 from db import add_product_price, delete_all_data, fetch_data, run_query, setup_table, store_prices
 
-st.set_page_config(page_title="Price Monitor", page_icon="📊", layout="wide")
-st.title("📊 Price Monitor")
-st.caption("Track 75 demo products across electronics, groceries, appliances and more. Sample INR prices are simulated for testing, not live retailer prices.")
+st.set_page_config(page_title="Krishna DC-Project-Price-Moniter-UI", page_icon="📊", layout="wide")
+st.title("📊 Krishna DC-Project-Price-Moniter-UI")
+st.caption("Krishna DC-Project-Price-Moniter-UI — Track 75 demo products across electronics, groceries, appliances and more. Sample INR prices are simulated for testing, not live retailer prices.")
 
 try:
     setup_table()
